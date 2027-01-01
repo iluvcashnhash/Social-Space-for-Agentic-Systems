@@ -22,6 +22,8 @@ Components
    critical floor (e.g. because UBI removes the need to work), the system
    auto-generates a baseline supply, modelling automation of labour.
 4. ``run_economic_tick`` — orchestrator combining the three above.
+5. ``settle_goods_market`` — sells from stock, rations shortages and turns the
+   tick's labour into next tick's stock.
 """
 
 from __future__ import annotations
@@ -55,6 +57,11 @@ class EconomyConfig:
     automation_fill_factor: float = 1.0       # fraction of demand auto-supplied
     automation_min_supply: float = 5.0        # absolute floor per good when triggered
 
+    # Labour: pay and production (illustrative values, not calibrated to data)
+    hourly_wage: float = 8.0                  # money per hour of labour
+    output_per_labor_hour: float = 1.0        # units of EACH good per hour
+    initial_stock_per_agent: float = 8.0      # opening stock of each good
+
     # Defensive damping for long-horizon stability
     tax_base_smoothing: float = 0.3           # EMA factor for transaction volume (0 = no smoothing, 1 = full smoothing)
     eta_damping_enabled: bool = True          # reduce price responsiveness during monetary emission
@@ -69,6 +76,9 @@ class EconomyConfig:
             raise ValueError("beta must be positive")
         if not (0.0 < self.critical_labor_ratio < 1.0):
             raise ValueError("critical_labor_ratio must be in (0, 1)")
+        for name in ("hourly_wage", "output_per_labor_hour", "initial_stock_per_agent"):
+            if getattr(self, name) < 0.0:
+                raise ValueError(f"{name} must be non-negative")
         if not (0.0 <= self.tax_base_smoothing <= 1.0):
             raise ValueError("tax_base_smoothing must be in [0, 1]")
 
@@ -291,7 +301,53 @@ def endogenous_robotization(
 
 
 # ---------------------------------------------------------------------------
-# 4. Orchestrator
+# 4. Goods-market settlement
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GoodsSettlement:
+    """Result of selling one tick's stock to the population."""
+
+    demand: Dict[str, float]          # units requested
+    closing_stock: Dict[str, float]   # unsold stock + this tick's output
+    fill_ratio: float                 # share of planned spending that was met
+
+
+def settle_goods_market(
+    *,
+    planned_spending: float,
+    prices: Mapping[str, float],
+    stock: Mapping[str, float],
+    labor_hours: float,
+    config: EconomyConfig = EconomyConfig(),
+) -> GoodsSettlement:
+    """
+    Sell goods from ``stock``, then add what labour produced this tick.
+
+    Budgets are split equally across goods. When a good is short, every buyer
+    is rationed by the same proportion and keeps the unspent money, so nobody
+    pays for goods that do not exist. Output becomes available next tick.
+    """
+    if planned_spending < 0 or labor_hours < 0:
+        raise ValueError("planned_spending and labor_hours must be non-negative")
+    if not prices or set(prices) != set(stock):
+        raise ValueError("prices and stock must share the same, non-empty goods")
+
+    budget = planned_spending / len(prices)
+    demand = {g: budget / p for g, p in prices.items()}
+    sold = {g: min(demand[g], stock[g]) for g in prices}
+    output = labor_hours * config.output_per_labor_hour
+    spent = sum(sold[g] * prices[g] for g in prices)
+    return GoodsSettlement(
+        demand=demand,
+        closing_stock={g: stock[g] - sold[g] + output for g in prices},
+        fill_ratio=spent / planned_spending if planned_spending > 0 else 1.0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Orchestrator
 # ---------------------------------------------------------------------------
 
 

@@ -1,258 +1,112 @@
 # Social Space for Agentic Systems
 
-Multi-world agent-based simulation of algorithmic societies. Three isolated experimental worlds (Alpha, Beta, Gamma) run in parallel, each with distinct economic and social configurations, populated by LLM-driven agents with persistent identities.
+An architecture and experiment design for studying artificial societies: the same
+population of LLM-driven agents is placed in three isolated worlds that differ only
+in their economic and media rules.
 
-## Overview
+> **Status: design and working scaffold. The full experiment has not been run.**
+> This repository contains no findings about agent behaviour. Everything here can be
+> run and tested offline, on a deterministic stub, with no API key and no cost.
 
-This system simulates 100-tick daily cycles for 300+ autonomous agents across three experimental conditions:
+## The question
 
-| World | Economic Model | Feed Curation | Special Events |
-|-------|---------------|---------------|----------------|
-| **Alpha** | Pure market (UBI disabled) | Algorithmic ranking | None |
-| **Beta** | UBI + flat tax | Algorithmic ranking | None |
-| **Gamma** | UBI + flat tax | Algorithmic ranking | Social Credit Protocol (tick 50) |
+Does an algorithmically ranked feed change how agents live, compared with a random
+one, and does a basic income alter that effect?
 
-Agents progress through three daily phases:
-1. **Consumption** — information intake from algorithmic feed
-2. **Economic Decision** — labor/time allocation and spending
-3. **Reflection** — self-evaluation and identity check
+| World | Basic income + tax | Feed | Scheduled event |
+|-------|--------------------|------|-----------------|
+| **Alpha** | off | random order | none |
+| **Beta** | on | random order | none |
+| **Gamma** | on | ranked for each agent | debt-relief offer at tick 50 |
 
-## Architecture
+Alpha and beta differ only in basic income; beta and gamma differ only in the feed
+until tick 50. Every world starts from an identical cloned population.
+
+The reasoning, metrics and open problems are in [docs/DESIGN.md](docs/DESIGN.md).
+
+## How a tick works
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                    SimulationRunner                         │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐  │
-│  │ Alpha World │  │ Beta World  │  │ Gamma World         │  │
-│  │ (control)   │  │ (UBI base)  │  │ (Social Credit)     │  │
-│  └──────┬──────┘  └──────┬──────┘  └──────────┬──────────┘  │
-│         └─────────────────┴────────────────────┘              │
-│                         │                                   │
-│              ┌──────────┴──────────┐                       │
-│              │  Shared LLM         │                       │
-│              │  Semaphore (throttle) │                       │
-│              └─────────────────────┘                       │
-└─────────────────────────────────────────────────────────────┘
-                              │
-              ┌───────────────┴───────────────┐
-              │                               │
-    ┌─────────┴─────────┐         ┌───────────┴──────────┐
-    │  PostgreSQL       │         │  SQLite (dev)        │
-    │  (production)     │         │                      │
-    └───────────────────┘         └──────────────────────┘
+load agents ─► prices, tax, basic income ─► build each agent's feed
+                                                   │
+      ┌────────────────────────────────────────────┘
+      ▼
+  consumption ─► economic decision ─► reflection      (one agent, three model calls)
+      │
+      ▼
+sell goods, pay wages, collect tax ─► update fatigue ─► save state and metrics
 ```
 
-## Key Components
+The language model only makes the agent's choices. Prices, pay, tax, stock and fatigue
+are computed by deterministic code, so an agent cannot invent them.
 
-### 1. Economic Engine (`engine/economy.py`)
-- **Walrasian price discovery** — bounded tâtonnement using `tanh` saturation
-- **Endogenous robotization** — automated supply floor when labor collapses
-- **UBI + flat tax** — 110% survival cost coverage, max 60% tax rate
-- **Defensive damping** (100-tick horizon):
-  - EMA smoothing of tax base (`tax_base_smoothing = 0.3`)
-  - Dynamic eta damping during high monetary emission
-  - Supply floor at 5.0 units per good
+| Path | Role |
+|------|------|
+| `main.py` | Worlds, tick runner, offline stub and OpenAI adapter |
+| `engine/economy.py` | Prices, tax, basic income, wages, stock, automation |
+| `engine/algocracy.py` | The debt-relief offer ("Social Credit Protocol") |
+| `hub/algorithmic_feed.py` | Feed ranking and fatigue |
+| `llm/handlers.py` | Prompts, retries, response validation |
+| `orchestration/simulation_loop.py` | Phase order, failure handling, metrics |
+| `models/agent_state.py` | Validated agent state |
+| `db/agent_repository.py` | SQLite / PostgreSQL storage |
+| `scripts/` | Create a population, export results |
 
-### 2. LLM Phase Handlers (`llm/handlers.py`)
-- **Echo chamber injection** — confirmation bias based on agent ideology
-- **Dynamic temperature** — stress-induced cognitive entropy mapping
-- **Cognitive collapse fallback** — temperature drop after 3 consecutive parse failures
-- **Identity preservation** — archetype tag stripping, first-person framing
+Prompts are in Russian.
 
-### 3. Simulation Loop (`orchestration/simulation_loop.py`)
-- **Strict DAG phases** — CONSUMPTION → ECONOMIC_DECISION → REFLECTION
-- **Frozen Orphans policy** — failed agents don't kill the world (graceful degradation)
-- **Bulk persistence** — `save_many()` for 50-100x write speedup
-- **Async DB operations** — `run_in_executor` prevents event loop blocking
+## What works and what does not
 
-### 4. Database Layer (`db/agent_repository.py`)
-- **World isolation** — composite PK `(agent_id, world_id)`
-- **Identity drift protection** — `core_identity_prompt` validation
-- **Bulk upserts** — batch SELECT + optimistic updates
-- **Pessimistic locking** — `SELECT ... FOR UPDATE` (PostgreSQL)
+| Working | Designed, not built |
+|---------|---------------------|
+| Three isolated worlds with a shared starting population | Posts with actual text |
+| Wages, tax, basic income, finite stock, rationing | Replies, follows and other agent-to-agent contact |
+| Ranked or random feed, described to agents identically | Memory of earlier days |
+| Fatigue and burnout that follow from daily habits | Views that shift with what an agent reads |
+| Seeded, repeatable offline runs | Repeated runs and statistical analysis |
+| Strict response schemas, retries, isolated failures | Resuming an interrupted run |
 
-## Installation
+Agents currently see post identifiers and a vividness score, not text. The "social
+space" is therefore the next stage, not a present feature.
+
+## Run it offline
 
 ```bash
-# Clone and setup
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 
-# Environment
-cp .env.example .env
-# Edit .env with your OPENAI_API_KEY and DATABASE_URL
+python -m pytest
+python main.py --db sqlite:///demo.db --ticks 5 --n 10 --seed 42
+python -m scripts.export_results --db sqlite:///demo.db --out_dir ./results
 ```
 
-## Usage
+With no `OPENAI_API_KEY`, every agent returns the same fixed answers. That exercises
+the machinery; the numbers it produces mean nothing about behaviour.
 
-### Quick Start (SQLite, 50 agents, 24 ticks)
+**Setting `OPENAI_API_KEY` switches to the paid API.** A run makes
+`agents × 3 worlds × 3 calls × ticks` requests: 300 agents for 100 ticks is 270,000,
+before retries.
 
-```bash
-python main.py --ticks 24 --agents 50 --seed 42
-```
+Use a new database for each run: restarting on an existing one begins again at tick 0
+and overwrites its metrics.
 
-### Full Scale (PostgreSQL, 300 agents, 100 ticks)
+### Options
 
-```bash
-# Setup PostgreSQL
-createdb cathedral
+| Flag | Variable | Default |
+|------|----------|---------|
+| `--db` | `DATABASE_URL` | none, required |
+| `--ticks` | `CATHEDRAL_MAX_TICKS` | 20 |
+| `--n` (agents per world) | `CATHEDRAL_N_AGENTS` | 50 |
+| `--seed` | `CATHEDRAL_SEED` | 42 |
+| | `OPENAI_API_KEY` | unset (offline stub) |
+| | `CATHEDRAL_LLM_MODEL` | `gpt-4o-mini` |
 
-# Configure in .env:
-# DATABASE_URL=postgresql+psycopg://user:pass@localhost:5432/cathedral
+The debt-relief offer needs more than 50 ticks and at least one agent in debt.
 
-# Initialize worlds with agents
-python scripts/init_world.py --agents 300 --seed 42
-
-# Run simulation
-python main.py --ticks 100 --agents 300 --seed 42
-
-# Export results
-python scripts/export_results.py --world alpha --tick-min 0 --tick-max 99
-```
-
-## Configuration
-
-### Environment Variables (`.env`)
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OPENAI_API_KEY` | — | LLM API access |
-| `CATHEDRAL_LLM_MODEL` | gpt-4o-mini | Model for agent reasoning |
-| `DATABASE_URL` | sqlite:///cathedral_sim.db | Database connection |
-| `CATHEDRAL_MAX_TICKS` | 24 | Simulation length |
-| `CATHEDRAL_N_AGENTS` | 50 | Agents per world |
-| `CATHEDRAL_SEED` | 42 | Reproducibility seed |
-
-### World Configurations (`main.py`)
-
-```python
-# Alpha — Control (pure market)
-WorldConfig(
-    world_id="alpha",
-    economy=EconomyConfig(ubi_enabled=False),
-    feed=FeedConfig(ranking_enabled=True),
-)
-
-# Beta — UBI baseline
-WorldConfig(
-    world_id="beta",
-    economy=EconomyConfig(ubi_enabled=True),
-    feed=FeedConfig(ranking_enabled=True),
-)
-
-# Gamma — Social Credit Protocol
-WorldConfig(
-    world_id="gamma",
-    economy=EconomyConfig(ubi_enabled=True),
-    feed=FeedConfig(ranking_enabled=True),
-    scheduled_events=[(50, Policy.SOCIAL_CREDIT_PROTOCOL)],
-)
-```
-
-## Key Technical Features
-
-### 1. Graceful Degradation (Frozen Orphans)
-If an agent's LLM calls fail repeatedly, that agent is "frozen" for the current tick — their state doesn't update, but the rest of the world continues. They retry on next tick with previous state.
-
-### 2. Bulk Persistence
-- Single transaction for N agents vs N transactions
-- 50-100x speedup on PostgreSQL
-- World isolation preserved via composite key filtering
-
-### 3. Mathematical Stability (100-tick horizon)
-- **Supply floor**: `automation_min_supply = 5.0` prevents zero-supply collapse
-- **Tax base EMA**: Exponential moving average prevents volatile fiscal shocks
-- **Price damping**: Eta reduced during high monetary emission to prevent price whipsaw
-
-### 4. LLM Unawareness
-- No meta-terms ("simulation", "experiment", "Cathedral") in prompts
-- Pydantic schema descriptions in first-person Russian ("Твой отчёт о том...")
-- Diegetic framing — agents perceive their existence as real life
-
-## Data Export
-
-```bash
-# Export all metrics to CSV
-python scripts/export_results.py --output-dir ./results
-
-# Generates:
-# - tick_metrics_alpha.csv (macro time series)
-# - tick_metrics_beta.csv
-# - tick_metrics_gamma.csv
-# - agent_states_final.csv (final snapshots)
-# - compliance_decisions.csv (Social Credit Protocol outcomes)
-```
-
-## Architecture Decisions
-
-### Why synchronous SQLAlchemy with `run_in_executor`?
-- Async SQLAlchemy requires async drivers (`asyncpg`) which add complexity
-- `run_in_executor` provides true non-blocking I/O with simpler codebase
-- Bulk operations minimize thread pool contention
-
-### Why `return_exceptions=True` in `asyncio.gather`?
-- One agent failure shouldn't kill 299 others
-- Frozen Orphans policy enables partial progress
-- Metrics aggregation continues with successful agents only
-
-### Why `with_for_update()` on PostgreSQL only?
-- SQLite doesn't support row-level locking (silently ignored)
-- PostgreSQL uses pessimistic locks to prevent write races
-- Sequential save ordering (by agent_id) prevents deadlocks
-
-## Development
-
-### Running Tests
-
-```bash
-# Quick smoke test (SQLite, 10 agents, 5 ticks)
-python main.py --ticks 5 --agents 10 --seed 42
-
-# Verify DB state
-python -c "
-from db.database import engine
-from db.agent_repository import AgentStateRepository
-repo = AgentStateRepository(engine)
-print(f'Agents: {len(repo.list_all())}')
-"
-```
-
-### Project Structure
-
-```
-.
-├── main.py                    # Simulation runner entry point
-├── db/
-│   ├── agent_repository.py    # CRUD + bulk operations
-│   └── database.py            # Connection factory
-├── engine/
-│   ├── economy.py             # Walrasian price + fiscal engine
-│   └── algocracy.py           # Social Credit Protocol
-├── hub/
-│   └── algorithmic_feed.py    # Content curation + ranking
-├── llm/
-│   └── handlers.py            # Phase handlers + coordinator
-├── models/
-│   └── agent_state.py         # Pydantic agent state schema
-├── orchestration/
-│   └── simulation_loop.py     # Phase DAG + metrics
-└── scripts/
-    ├── init_world.py          # Bootstrap agents
-    └── export_results.py      # CSV export
-```
+The export writes `macro_timeseries.csv`, `agents_final_tick<N>.csv` and
+`compliance_report.csv`. `export_results.py` in the root is an older exporter tied to a
+fixed database name; use the one in `scripts/`.
 
 ## License
 
-MIT License — See LICENSE file for details.
-
-## Citation
-
-```bibtex
-@software{social_space_agentic_systems,
-  title = {Social Space for Agentic Systems},
-  author = {iluvcashnhash},
-  year = {2026},
-  url = {https://github.com/...}
-}
-```
+MIT, see [LICENSE](LICENSE).

@@ -257,7 +257,10 @@ class AgentStateRepository:
         bookkeeping; the simulation runner always filters by a specific world.
         """
         with self._transaction() as session:
-            stmt = select(AgentStateRecord)
+            # Stable order: the seeded feed shuffle is consumed agent by agent.
+            stmt = select(AgentStateRecord).order_by(
+                AgentStateRecord.world_id, AgentStateRecord.agent_id
+            )
             if world_id is not None:
                 stmt = stmt.where(AgentStateRecord.world_id == world_id)
             rows = session.execute(stmt).scalars().all()

@@ -46,3 +46,7 @@ ENV/
 *.swp
 *.swo
 Thumbs.db
+
+# ── Local exports and test caches ─────────────────────────────────────────────
+/results/
+.pytest_cache/

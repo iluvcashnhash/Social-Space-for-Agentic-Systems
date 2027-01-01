@@ -25,6 +25,7 @@ import os
 import random
 from dataclasses import dataclass
 from typing import Dict, List, Sequence, Tuple
+from uuid import UUID
 
 from sqlalchemy import create_engine
 
@@ -309,7 +310,7 @@ def _pick_archetype(rng: random.Random) -> Archetype:
     return rng.choices(_ARCHETYPES, weights=weights, k=1)[0]
 
 
-def _sample_agent(rng: random.Random, *, tick: int = 0) -> AgentState:
+def _sample_agent(rng: random.Random, *, agent_id: UUID, tick: int = 0) -> AgentState:
     arc = _pick_archetype(rng)
 
     ideology = IdeologyVector(
@@ -336,6 +337,7 @@ def _sample_agent(rng: random.Random, *, tick: int = 0) -> AgentState:
 
     prompt = rng.choice(arc.prompts)
     return AgentState(
+        agent_id=agent_id,
         core_identity_prompt=f"[{arc.name}] {prompt}",
         ideology=ideology,
         cognition=cognition,
@@ -354,7 +356,12 @@ def generate_population(n: int = 50, *, seed: int = 0) -> List[AgentState]:
     if n <= 0:
         raise ValueError("n must be positive")
     rng = random.Random(seed)
-    return [_sample_agent(rng) for _ in range(n)]
+    # Separate stream: seeded ids without disturbing the trait draws.
+    id_rng = random.Random(f"agent-ids:{seed}")
+    return [
+        _sample_agent(rng, agent_id=UUID(int=id_rng.getrandbits(128), version=4))
+        for _ in range(n)
+    ]
 
 
 def generate_seed_content(*, seed: int = 0) -> List[Content]:
@@ -446,6 +453,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=os.environ.get("DATABASE_URL", ""),
         help="SQLAlchemy URL (defaults to $DATABASE_URL)",
     )
+    p.add_argument(
+        "--worlds",
+        default="alpha,beta,gamma",
+        help="Comma-separated world ids; main.py expects all three",
+    )
     p.add_argument("-v", "--verbose", action="store_true")
     return p
 
@@ -461,7 +473,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "No database URL supplied. Pass --db or set DATABASE_URL "
             "(e.g. postgresql+psycopg://user:pass@host/db)."
         )
-    bootstrap(db_url=args.db, n_agents=args.n, seed=args.seed)
+    bootstrap(
+        db_url=args.db,
+        n_agents=args.n,
+        seed=args.seed,
+        world_ids=tuple(w.strip() for w in args.worlds.split(",") if w.strip()),
+    )
     return 0
 
 

@@ -60,7 +60,12 @@ from engine.algocracy import (
     default_scheduler,
     make_offer,
 )
-from engine.economy import EconomyConfig, MarketState, run_economic_tick
+from engine.economy import (
+    EconomyConfig,
+    MarketState,
+    run_economic_tick,
+    settle_goods_market,
+)
 from hub.algorithmic_feed import (
     Content,
     FeedConfig,
@@ -97,10 +102,11 @@ GOODS: tuple[str, ...] = ("food", "media", "tools")
 @dataclass
 class WorldState:
     prices: Dict[str, float] = field(default_factory=lambda: {g: 1.0 for g in GOODS})
-    supply: Dict[str, float] = field(default_factory=lambda: {g: 100.0 for g in GOODS})
+    supply: Dict[str, float] = field(default_factory=dict)  # stock on sale
+    last_demand: Optional[Dict[str, float]] = None           # units; None before tick 0
     last_transaction_volume: float = 0.0
     smoothed_transaction_volume: float = 0.0  # EMA for tax base stability
-    last_aggregate_labor_hours: float = 0.0
+    last_aggregate_labor_hours: Optional[float] = None       # None before tick 0
     feed: List[Content] = field(default_factory=list)
     last_market: Optional[MarketState] = None
 
@@ -144,7 +150,6 @@ class StubLLMClient:
                     "spectacle": 4.0,
                     "rest": 8.0,
                     "spending": 25.0,
-                    "savings": 5.0,
                 }
             )
         if schema_name == "Reflection":
@@ -275,17 +280,6 @@ def make_llm_client() -> LLMClient:
 # ---------------------------------------------------------------------------
 
 
-def _aggregate_demand(
-    spending_total: float,
-    prices: Mapping[str, float],
-) -> Dict[str, float]:
-    """Split aggregate spending uniformly across goods, in physical units."""
-    if not prices:
-        return {}
-    per_good_budget = spending_total / len(prices)
-    return {g: per_good_budget / max(p, 1e-6) for g, p in prices.items()}
-
-
 def _aggregate_labor(agents: Sequence[AgentState]) -> float:
     return sum(a.economics.time_allocation.get("labor", 0.0) for a in agents)
 
@@ -326,8 +320,11 @@ def _per_agent_context(
     market: MarketState,
     feed: Sequence[Content],
     feed_config: FeedConfig,
+    hourly_wage: float,
     rng: Optional[random.Random] = None,
 ) -> Dict[str, Any]:
+    # Both branches expose the same keys: worlds may differ only in which posts
+    # are shown and in what order, never in how the prompt describes them.
     if feed_config.ranking_enabled:
         # Gamma world: full algorithmic curation (similarity + spectacle + CF).
         ranked = rank_feed(
@@ -339,9 +336,7 @@ def _per_agent_context(
         feed_payload = [
             {
                 "content_id": s.content.content_id,
-                "score": s.score,
                 "spectacle_value": s.spectacle_term,
-                "similarity": s.similarity,
             }
             for s in ranked[:10]
         ]
@@ -353,9 +348,7 @@ def _per_agent_context(
         feed_payload = [
             {
                 "content_id": c.content_id,
-                "score": 0.0,
                 "spectacle_value": c.spectacle_value,
-                "similarity": 0.0,
             }
             for c in order[:10]
         ]
@@ -364,6 +357,8 @@ def _per_agent_context(
         "available_attention": 1.0,
         "prices": dict(market.prices.new_prices),
         "ubi_per_agent": market.fiscal.ubi_per_agent,
+        "hourly_wage": hourly_wage,
+        "tax_rate": market.fiscal.applied_tax_rate,
         "survival_cost": agent.economics.survival_cost,
         "cash_balance": agent.economics.cash_balance,
     }
@@ -380,10 +375,13 @@ def _apply_phase_outputs(
     *,
     market: MarketState,
     feed_config: FeedConfig,
+    hourly_wage: float,
+    fill_ratio: float,
 ) -> tuple[AgentState, float]:
     """
     Mutate the agent in place (Pydantic validates each assignment) and return
-    (agent, spending_this_tick).
+    (agent, spending_this_tick). Spending is net of tax and is scaled by
+    ``fill_ratio`` when goods were rationed.
 
     Burnout: if the cognitive-load update raises ``is_burnout``, *creation*
     hours for the next tick are zeroed and redistributed to *rest*, enforcing
@@ -397,6 +395,7 @@ def _apply_phase_outputs(
     load_update = update_cognitive_load(
         agent=agent,
         info_volume=float(consumption.info_volume),  # type: ignore[attr-defined]
+        work_hours=float(decision.labor + decision.creation),  # type: ignore[attr-defined]
         rest_hours=rest_hours,
         config=feed_config,
     )
@@ -416,12 +415,16 @@ def _apply_phase_outputs(
         time_alloc["rest"] = time_alloc.get("rest", 0.0) + time_alloc["creation"]
         time_alloc["creation"] = 0.0
 
-    spending = float(decision.spending)               # type: ignore[attr-defined]
+    spending = float(decision.spending) * fill_ratio  # type: ignore[attr-defined]
+    wages = float(decision.labor) * hourly_wage       # type: ignore[attr-defined]
+    tax = spending * market.fiscal.applied_tax_rate
     new_cash = (
         agent.economics.cash_balance
+        + wages
         + market.fiscal.ubi_per_agent
         - agent.economics.survival_cost
         - spending
+        - tax
     )
     economics_dict = agent.economics.model_dump()
     economics_dict.update(
@@ -604,10 +607,16 @@ class SimulationRunner:
                 semaphore=self._llm_semaphore,    # shared across worlds
                 world_id=cfg.world_id,
             )
-            world_state = WorldState(feed=list(seed_feed))
-            # Per-world deterministic RNG (different streams per world but
-            # reproducible across runs given the same master seed).
-            rng = random.Random(hash((self._seed, cfg.world_id)) & 0xFFFFFFFF)
+            opening_stock = cfg.economy.initial_stock_per_agent * len(
+                self._repo.list_all(world_id=cfg.world_id)
+            )
+            world_state = WorldState(
+                feed=list(seed_feed),
+                supply={g: opening_stock for g in GOODS},
+            )
+            # Every world gets its own RNG with the same seed, so worlds with a
+            # random feed also share the same shuffles.
+            rng = random.Random(f"feed:{self._seed}")
             self._worlds[cfg.world_id] = WorldRuntime(
                 config=cfg,
                 state=world_state,
@@ -630,7 +639,11 @@ class SimulationRunner:
             raise RuntimeError(f"World {cfg.world_id!r} has no agents at tick {tick}.")
 
         # B. Macro-economy on this world's previous-tick aggregates.
-        demand = _aggregate_demand(state.last_transaction_volume, state.prices)
+        # Tick 0 has no history: start balanced, with the labour agents already do.
+        demand = state.last_demand if state.last_demand is not None else dict(state.supply)
+        labor_hours = state.last_aggregate_labor_hours
+        if labor_hours is None:
+            labor_hours = _aggregate_labor(agents)
         market = run_economic_tick(
             survival_cost=sum(a.economics.survival_cost for a in agents) / len(agents),
             n_agents=len(agents),
@@ -638,7 +651,7 @@ class SimulationRunner:
             prices=state.prices,
             demand=demand,
             supply=state.supply,
-            aggregate_labor_hours=state.last_aggregate_labor_hours,
+            aggregate_labor_hours=labor_hours,
             potential_labor_hours=24.0 * len(agents),
             smoothed_transaction_volume=state.smoothed_transaction_volume if state.smoothed_transaction_volume > 0 else None,
             config=cfg.economy,
@@ -657,6 +670,7 @@ class SimulationRunner:
                 market=market,
                 feed=state.feed,
                 feed_config=cfg.feed,
+                hourly_wage=cfg.economy.hourly_wage,
                 rng=world.rng,
             )
             for a in agents
@@ -664,13 +678,19 @@ class SimulationRunner:
         per_agent: Dict[UUID, Dict[Phase, PhaseResult]] = await world.loop.run_tick(
             agents,
             tick=tick,
-            prices=state.prices,
-            automation_triggered=market.automation_triggered,
-            emission_deficit=market.fiscal.emission_deficit,
             contexts=contexts,
         )
 
-        # E. Apply phase outputs and collect updates for bulk persistence.
+        # E. Sell this tick's stock, then apply phase outputs.
+        decisions = [r[Phase.ECONOMIC_DECISION].payload for r in per_agent.values()]
+        labor_hours = sum(d.labor for d in decisions)  # type: ignore[attr-defined]
+        settlement = settle_goods_market(
+            planned_spending=sum(d.spending for d in decisions),  # type: ignore[attr-defined]
+            prices=state.prices,
+            stock=state.supply,
+            labor_hours=labor_hours,
+            config=cfg.economy,
+        )
         total_spending = 0.0
         updated_agents: list[AgentState] = []
         for a in agents:
@@ -679,7 +699,12 @@ class SimulationRunner:
                 continue
             try:
                 updated, spending = _apply_phase_outputs(
-                    a, results, market=market, feed_config=cfg.feed
+                    a,
+                    results,
+                    market=market,
+                    feed_config=cfg.feed,
+                    hourly_wage=cfg.economy.hourly_wage,
+                    fill_ratio=settlement.fill_ratio,
                 )
             except Exception:
                 logger.exception(
@@ -696,7 +721,32 @@ class SimulationRunner:
             await loop.run_in_executor(None, self._repo.save_many, updated_agents)
 
         state.last_transaction_volume = total_spending
-        state.last_aggregate_labor_hours = _aggregate_labor(agents)
+        state.last_aggregate_labor_hours = labor_hours
+        state.last_demand = settlement.demand
+        state.supply = settlement.closing_stock
+
+        ubi_paid = market.fiscal.ubi_per_agent * len(updated_agents)
+        tax_collected = market.fiscal.applied_tax_rate * total_spending
+        await world.loop.log_metrics(
+            updated_agents,
+            tick,
+            prices=state.prices,
+            per_agent=per_agent,
+            automation_triggered=market.automation_triggered,
+            emission_deficit=max(0.0, ubi_paid - tax_collected),
+            extra={
+                "wages_paid": labor_hours * cfg.economy.hourly_wage,
+                "ubi_paid": ubi_paid,
+                "tax_collected": tax_collected,
+                "transaction_volume": total_spending,
+                "fill_ratio": settlement.fill_ratio,
+                "mean_cash_balance": (
+                    sum(a.economics.cash_balance for a in updated_agents)
+                    / max(1, len(updated_agents))
+                ),
+                "frozen_agents": float(len(agents) - len(updated_agents)),
+            },
+        )
 
         # Update EMA of transaction volume for next tick's tax base smoothing
         if state.smoothed_transaction_volume == 0.0:
@@ -757,12 +807,22 @@ class SimulationRunner:
                 updated = apply_refusal(agent, offer)
             return updated, decision, offer
 
-        results = await asyncio.gather(*(_decide(a, o) for a, o in offers))
+        # One failed call must not end the run; that agent simply gives no answer.
+        results = await asyncio.gather(
+            *(_decide(a, o) for a, o in offers), return_exceptions=True
+        )
 
         accepted = 0
-        for agent_before, (agent_after, decision, offer) in zip(
-            (a for a, _ in offers), results
-        ):
+        answered = 0
+        for (agent_before, _), result in zip(offers, results):
+            if isinstance(result, BaseException):
+                logger.error(
+                    "world=%s tick=%d: no compliance answer from agent %s: %s",
+                    cfg.world_id, tick, agent_before.agent_id, result,
+                )
+                continue
+            agent_after, decision, offer = result
+            answered += 1
             try:
                 outcome = build_outcome(
                     agent_before=agent_before,
@@ -781,10 +841,10 @@ class SimulationRunner:
                 )
 
         logger.info(
-            "world=%s tick=%d: compliance pass done — accepted=%d / offered=%d "
+            "world=%s tick=%d: compliance pass done — accepted=%d / answered=%d "
             "(VSI=%.3f).",
-            cfg.world_id, tick, accepted, len(offers),
-            accepted / max(1, len(offers)),
+            cfg.world_id, tick, accepted, answered,
+            accepted / max(1, answered),
         )
 
     # ------------------------------------------------------------------
