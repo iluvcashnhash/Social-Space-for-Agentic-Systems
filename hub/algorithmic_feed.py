@@ -13,7 +13,7 @@ thanks to UBI. It provides four coupled mechanisms:
    content sits inside the agent's echo chamber the *experienced* reward is
    distorted upward, modelling dopaminergic over-reinforcement of confirmation.
 4. **Burnout dynamics** — discrete update of ``cognitive_load`` from the
-   continuous ODE ``dL/dt = α·InfoVolume - γ·Rest``; a flag is raised when the
+   continuous ODE ``dL/dt = α·InfoVolume + ω·Work - γ·Rest·L``; a flag is raised when the
    agent's personal ``burnout_threshold`` is crossed, blocking *creation* in
    the next tick.
 
@@ -83,16 +83,18 @@ class FeedConfig:
                                            # the echo chamber
 
     # Burnout / fatigue ODE coefficients
-    alpha: float = 0.05               # info-volume -> load
-    gamma: float = 0.08               # rest -> recovery
+    # Illustrative values: 8h work / 8h rest settles near 0.4, a 14h day near 0.9.
+    alpha: float = 0.03               # info-volume -> load
+    omega: float = 0.015              # hours of labour + creation -> load
+    gamma: float = 0.05               # rest -> recovery, proportional to load
     load_floor: float = 0.0
     load_ceiling: float = 1.0
 
     def __post_init__(self) -> None:
         if self.attention_lambda < 0:
             raise ValueError("attention_lambda must be non-negative")
-        if self.alpha < 0 or self.gamma < 0:
-            raise ValueError("alpha and gamma must be non-negative")
+        if self.alpha < 0 or self.omega < 0 or self.gamma < 0:
+            raise ValueError("alpha, omega and gamma must be non-negative")
         if not (0.0 <= self.echo_chamber_threshold <= 1.0):
             raise ValueError("echo_chamber_threshold must be in [0, 1]")
 
@@ -259,6 +261,7 @@ def update_cognitive_load(
     *,
     agent: AgentState,
     info_volume: float,
+    work_hours: float,
     rest_hours: float,
     dt: float = 1.0,
     config: FeedConfig = FeedConfig(),
@@ -267,7 +270,11 @@ def update_cognitive_load(
     Discrete Euler step of the fatigue ODE
 
     .. math::
-        \frac{dL}{dt} = \alpha\,\text{InfoVolume} - \gamma\,\text{Rest}
+        \frac{dL}{dt} = \alpha\,\text{InfoVolume} + \omega\,\text{Work}
+                        - \gamma\,\text{Rest}\,L
+
+    Recovery is proportional to the load, so steady habits settle at a steady
+    load instead of drifting to one of the bounds.
 
     The new load is clamped to ``[load_floor, load_ceiling]``. If it crosses
     the agent's personal ``burnout_threshold`` the returned ``is_burnout``
@@ -276,13 +283,20 @@ def update_cognitive_load(
     """
     if info_volume < 0:
         raise ValueError("info_volume must be non-negative")
+    if work_hours < 0:
+        raise ValueError("work_hours must be non-negative")
     if rest_hours < 0:
         raise ValueError("rest_hours must be non-negative")
     if dt <= 0:
         raise ValueError("dt must be positive")
 
-    delta = (config.alpha * info_volume - config.gamma * rest_hours) * dt
-    raw = agent.cognition.cognitive_load + delta
+    load = agent.cognition.cognitive_load
+    delta = (
+        config.alpha * info_volume
+        + config.omega * work_hours
+        - config.gamma * rest_hours * load
+    ) * dt
+    raw = load + delta
     new_load = max(config.load_floor, min(config.load_ceiling, raw))
 
     is_burnout = new_load >= agent.cognition.burnout_threshold

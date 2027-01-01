@@ -310,8 +310,8 @@ def export_compliance_report(engine: Engine, out_path: str) -> Optional[pd.DataF
       * ``voluntary_submission_index``: ``n_accepted / n_offers``.
       * ``mean_authenticity_delta_accepted``: average
         ``authenticity_after - authenticity_before`` *for accepted offers*.
-        This is the per-capita capitulation cost the experiment is built to
-        measure; refusals are excluded by construction (their delta is 0
+        This is an *assumption* (``SocialCreditConfig.authenticity_penalty``,
+        clipped at 0), not a finding; refusals are excluded by construction (their delta is 0
         because the runner does not mutate refusal-state).
       * ``mean_debt_before`` / ``mean_forgiveness_amount``: descriptive
         anchors so a reader can sanity-check that worlds were comparable

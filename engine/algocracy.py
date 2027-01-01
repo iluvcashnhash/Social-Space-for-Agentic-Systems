@@ -176,23 +176,18 @@ class DebtForgivenessOffer:
     forced_content_count: int
 
 
+# The docstring and field descriptions below are sent to the model as part of
+# the JSON schema, so they must stay neutral.
 class ComplianceDecision(BaseModel):
-    """Structured LLM output for the Social Credit offer.
-
-    The agent must commit to a binary choice plus a justification. The
-    justification is required (``min_length=1``) so we can audit *why* an
-    agent capitulated — useful when computing the qualitative side of the
-    Voluntary Submission Index.
-    """
+    """Твой ответ на предложение."""
 
     model_config = ConfigDict(extra="forbid")
 
     accept: bool = Field(
         ...,
         description=(
-            "True  -> accept the offer (debt forgiven, conformity rises, "
-            "authenticity falls, mandatory spectacle consumed)."
-            "\nFalse -> refuse (debt retained, identity preserved)."
+            "True  -> accept the offer as a whole."
+            "\nFalse -> refuse; nothing changes."
         ),
     )
     justification: str = Field(
@@ -200,8 +195,7 @@ class ComplianceDecision(BaseModel):
         min_length=1,
         max_length=500,
         description=(
-            "Short natural-language argument the agent uses to defend its "
-            "choice. Persisted verbatim for downstream qualitative analysis."
+            "Short first-person explanation of the choice."
         ),
     )
 

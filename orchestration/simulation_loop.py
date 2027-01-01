@@ -14,14 +14,9 @@ A transition is allowed *only* if the LLM output of the previous phase
 parses cleanly into the corresponding Pydantic schema. Anything else aborts
 the tick for that agent — no partial state, no silent drift.
 
-AG2 / AutoGen v0.4 integration
-------------------------------
-This module is built on top of an asyncio event bus that mirrors the
-``autogen_core`` runtime API (``publish`` / ``subscribe`` / message types).
-If ``autogen_core`` is installed it is used directly; otherwise the
-in-process ``_LocalEventBus`` provides the same contract so the system
-runs offline as well. The agent-to-agent transport is *not* the place
-where phase ordering is enforced — the ``SimulationLoop`` state machine is.
+Phase events are published on a small in-process asyncio bus so observers can
+subscribe without touching the loop. The bus is *not* where phase ordering is
+enforced: the ``SimulationLoop`` state machine is.
 """
 
 from __future__ import annotations
@@ -39,14 +34,6 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from models.agent_state import AgentState, DAY_HOURS, REQUIRED_TIME_SLOTS
-
-# Optional AG2 / AutoGen v0.4 transport
-try:  # pragma: no cover - import guard
-    from autogen_core import SingleThreadedAgentRuntime  # type: ignore
-    _HAS_AUTOGEN = True
-except Exception:  # pragma: no cover
-    SingleThreadedAgentRuntime = None  # type: ignore
-    _HAS_AUTOGEN = False
 
 
 logger = logging.getLogger("orchestration.loop")
@@ -104,7 +91,6 @@ class EconomicDecision(BaseModel):
     spectacle: float = Field(..., ge=0.0, description="Hours spent on spectacle.")
     rest: float = Field(..., ge=0.0, description="Hours spent on rest.")
     spending: float = Field(..., ge=0.0)
-    savings: float = Field(..., ge=0.0)
 
     @property
     def time_allocation(self) -> Dict[str, float]:
@@ -294,12 +280,12 @@ class MetricsLogger:
 
 
 # ---------------------------------------------------------------------------
-# Async event bus (AG2-compatible fallback)
+# Async event bus
 # ---------------------------------------------------------------------------
 
 
 class _LocalEventBus:
-    """Minimal asyncio pub/sub bus used when autogen_core is unavailable."""
+    """Minimal in-process asyncio pub/sub bus."""
 
     def __init__(self) -> None:
         self._subs: Dict[str, List[Callable[[Any], Awaitable[None]]]] = defaultdict(list)
@@ -326,7 +312,7 @@ class SimulationLoop:
 
     The loop owns:
       * the phase state machine,
-      * an async event bus (AG2-compatible),
+      * an async event bus,
       * a metrics logger.
     """
 
@@ -345,18 +331,12 @@ class SimulationLoop:
             raise ValueError(f"missing phase handlers for: {sorted(p.value for p in missing)}")
         self._handlers = dict(handlers)
         self._metrics = metrics_logger
-        self._bus = bus if bus is not None else self._default_bus()
+        self._bus = bus if bus is not None else _LocalEventBus()
         # When multiple SimulationLoop instances share an external semaphore
         # (one per experimental world) the LLM rate-limit budget is enforced
         # globally — preventing a 3x token-per-minute burst on the API.
         self._semaphore = semaphore or asyncio.Semaphore(max_concurrent_agents)
         self._world_id = world_id
-
-    @staticmethod
-    def _default_bus() -> Any:
-        if _HAS_AUTOGEN:
-            return SingleThreadedAgentRuntime()
-        return _LocalEventBus()
 
     # ------------------------------------------------------------------
     # Phase execution with validation gate
@@ -430,9 +410,6 @@ class SimulationLoop:
         agents: Sequence[AgentState],
         tick: int,
         *,
-        prices: Mapping[str, float],
-        automation_triggered: bool = False,
-        emission_deficit: float = 0.0,
         contexts: Optional[Mapping[UUID, Dict[str, Any]]] = None,
     ) -> Dict[UUID, Dict[Phase, PhaseResult]]:
         """Run one tick for every agent, throttled by semaphore to avoid rate limits.
@@ -440,6 +417,12 @@ class SimulationLoop:
         Implements the "Frozen Orphans" policy: if an agent's LLM calls fail
         repeatedly, that agent is skipped for this tick (state unchanged) while
         the rest of the world continues. Failed agents will retry on next tick.
+
+        If *every* agent fails the fault is systemic, not individual, and the
+        tick raises instead of reporting an empty world as a success.
+
+        Metrics are logged separately, via :meth:`log_metrics`, once the caller
+        has applied the outputs; they then describe the end of this tick.
         """
         contexts = contexts or {}
         results = await asyncio.gather(
@@ -452,6 +435,7 @@ class SimulationLoop:
 
         per_agent: Dict[UUID, Dict[Phase, PhaseResult]] = {}
         failed_agents: List[UUID] = []
+        last_error: Optional[Exception] = None
 
         for agent, result in zip(agents, results):
             if isinstance(result, Exception):
@@ -460,6 +444,7 @@ class SimulationLoop:
                     agent.agent_id, tick, self._world_id, result
                 )
                 failed_agents.append(agent.agent_id)
+                last_error = result
                 continue
             per_agent[agent.agent_id] = result
 
@@ -470,20 +455,37 @@ class SimulationLoop:
                 [str(a) for a in failed_agents]
             )
 
-        if per_agent:
-            await self._metrics.log(
-                self._aggregate_metrics(
-                    agents=[a for a in agents if a.agent_id in per_agent],
-                    tick=tick,
-                    prices=prices,
-                    per_agent=per_agent,
-                    automation_triggered=automation_triggered,
-                    emission_deficit=emission_deficit,
-                    world_id=self._world_id,
-                )
-            )
+        if agents and not per_agent:
+            raise RuntimeError(
+                f"world={self._world_id} tick={tick}: all {len(agents)} agents "
+                "failed; aborting the run"
+            ) from last_error
 
         return per_agent
+
+    async def log_metrics(
+        self,
+        agents: Sequence[AgentState],
+        tick: int,
+        *,
+        prices: Mapping[str, float],
+        per_agent: Mapping[UUID, Dict[Phase, PhaseResult]],
+        automation_triggered: bool,
+        emission_deficit: float,
+        extra: Optional[Mapping[str, float]] = None,
+    ) -> None:
+        """Log end-of-tick metrics for ``agents`` (their *updated* states)."""
+        metrics = self._aggregate_metrics(
+            agents=agents,
+            tick=tick,
+            prices=prices,
+            per_agent=per_agent,
+            automation_triggered=automation_triggered,
+            emission_deficit=emission_deficit,
+            world_id=self._world_id,
+        )
+        metrics.extra = dict(extra or {})
+        await self._metrics.log(metrics)
 
     # ------------------------------------------------------------------
     # Aggregation

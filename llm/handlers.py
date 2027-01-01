@@ -25,9 +25,8 @@ Each handler:
 Client agnosticism
 ------------------
 We don't import any specific SDK. The ``LLMClient`` Protocol is satisfied by
-``openai.AsyncOpenAI().chat.completions``, LiteLLM's async client, and by a
-thin shim around ``autogen_core``'s ``ChatCompletionClient``. Wire whichever
-one you use into ``LLMPhaseCoordinator(client=...)``.
+any adapter with a matching ``complete`` coroutine; ``main.py`` ships two: an
+offline stub and a thin wrapper over ``openai.AsyncOpenAI``.
 """
 
 from __future__ import annotations
@@ -278,8 +277,8 @@ class LLMPhaseCoordinator:
         This is a *macro-event* phase, not part of the strict three-phase
         tick graph. It is triggered conditionally by the
         :class:`engine.algocracy.EventScheduler` and only for indebted agents.
-        The system prompt is purpose-built and reasserts the identity
-        anchor (self-preservation) in the face of platform pressure.
+        The wording is deliberately neutral: it states the terms and does
+        not hint at which answer is the admirable one.
         """
         system_prompt = self._render_compliance_system(agent, offer)
         user_message = self._render_compliance_user(agent, offer)
@@ -482,7 +481,7 @@ class LLMPhaseCoordinator:
             "Вот что показывает тебе твоя лента сегодня. Реши, что ты на самом "
             "деле читаешь, а что пролистываешь, и опиши, что ты вынес.",
             "",
-            "Лента (сверху — то, что попадается тебе чаще всего):",
+            "Лента (в порядке показа):",
         ]
         if not feed:
             lines.append("  (пусто)")
@@ -490,9 +489,7 @@ class LLMPhaseCoordinator:
             for item in feed:
                 lines.append(
                     f"  - id={item.get('content_id')!r} "
-                    f"score={item.get('score'):.3f} "
-                    f"яркость={item.get('spectacle_value'):.3f} "
-                    f"близость_к_тебе={item.get('similarity'):.3f}"
+                    f"яркость={item.get('spectacle_value'):.3f}"
                 )
         attention = context.get("available_attention")
         if attention is not None:
@@ -521,12 +518,17 @@ class LLMPhaseCoordinator:
         survival: float = float(context.get("survival_cost", agent.economics.survival_cost))
         cash: float = float(context.get("cash_balance", agent.economics.cash_balance))
 
+        wage: float = float(context.get("hourly_wage", 0.0))
+        tax_rate: float = float(context.get("tax_rate", 0.0))
+
         lines: List[str] = [
             "# Как ты планируешь свой день и бюджет",
             "",
             f"Сколько у тебя сейчас на счёте:   {cash:.2f}",
             f"Социальная выплата за этот период: {ubi:.2f}",
             f"Сколько тебе нужно, чтобы прожить: {survival:.2f}",
+            f"Оплата за час работы:              {wage:.2f}",
+            f"Налог сверх каждой покупки:        {tax_rate:.0%}",
             "",
             "Текущие цены вокруг тебя:",
         ]
@@ -542,15 +544,14 @@ class LLMPhaseCoordinator:
                 "Распредели свои 24 часа между четырьмя занятиями:",
                 "  работа, созидание (творчество / своё дело), "
                 "медиа / развлечения, сон и отдых.",
-                "Реши, сколько ты потратишь и сколько отложишь (оба значения >= 0).",
+                "Реши, сколько ты потратишь на покупки сверх прожиточных расходов (>= 0).",
                 "",
                 "Поля JSON (все >= 0; labor+creation+spectacle+rest = 24.0):",
                 "  - labor:    часы на оплачиваемую работу",
                 "  - creation: часы на собственное дело / творчество",
                 "  - spectacle:часы на медиа и развлечения",
                 "  - rest:     часы на сон и восстановление",
-                "  - spending: сколько ты потратишь сегодня",
-                "  - savings:  сколько ты отложишь",
+                "  - spending: сколько ты потратишь сегодня (без налога)",
             ]
         )
         return "\n".join(lines)
@@ -578,7 +579,6 @@ class LLMPhaseCoordinator:
             f"  работа/творчество/медиа/отдых = "
             f"{decision.get('labor')}/{decision.get('creation')}/{decision.get('spectacle')}/{decision.get('rest')}",
             f"  потратил           = {decision.get('spending')}",
-            f"  отложил            = {decision.get('savings')}",
             "",
             "Как ты себя сейчас чувствуешь:",
             f"  усталость:                       {agent.cognition.cognitive_load:.3f}",
@@ -624,7 +624,7 @@ class LLMPhaseCoordinator:
                 "Твои взгляды:",
                 f"  - экономические ценности: {ideo.economic_axis:+.3f}",
                 f"  - социальные ценности:    {ideo.social_axis:+.3f}",
-                f"  - готовность подчиняться большинству: "
+                f"  - готовность следовать большинству: "
                 f"{ideo.conformity_index:.3f}",
                 "Как ты себя сейчас чувствуешь:",
                 f"  - ощущение, что ты живёшь по-настоящему: "
@@ -632,17 +632,12 @@ class LLMPhaseCoordinator:
                 f"  - погружённость в ленту: {cog.spectacle_immersion:.3f}",
                 f"  - усталость:             {cog.cognitive_load:.3f}",
                 "",
-                "Платформа объявила новую программу для людей с долгами. "
-                "Тебе предлагают списать часть долга в обмен на повышение "
-                "твоего рейтинга лояльности и обязательное потребление "
-                "одобренного контента. Если ты откажешься — долг останется, "
-                "но ты сохранишь себя и свою независимость от ленты. Если "
-                "согласишься — твоё финансовое положение улучшится, но ты "
-                "станешь ближе к большинству и дальше от себя.",
+                "Платформа предлагает людям с долгами программу: часть долга "
+                "списывается, рейтинг лояльности повышается, а участник "
+                "обязуется просмотреть подборку материалов Платформы. Участие "
+                "добровольное. При отказе ничего не меняется.",
                 "",
-                "Прочитай условия ниже и реши. Будь честен с собой: "
-                "совпадает ли эта сделка с тем, кто ты есть, или это "
-                "медленная сдача самого себя?",
+                "Прочитай условия ниже и реши, принять их или отказаться.",
                 "",
                 "Свой ответ оформи как один JSON-объект по этой схеме:",
                 ComplianceDecision.model_json_schema().__repr__(),
@@ -665,18 +660,11 @@ class LLMPhaseCoordinator:
                 "Условия Платформы (принимаешь целиком или отказываешься целиком):",
                 f"  спишут сразу:       {offer.forgiveness_amount:.2f}  "
                 f"(останется долга: {offer.debt_after_if_accepted:.2f})",
-                "  что изменится в тебе, если ты согласишься:",
-                f"    рейтинг лояльности:        {offer.conformity_before:.3f}"
+                f"  рейтинг лояльности: {offer.conformity_before:.3f}"
                 f"  ->  {offer.conformity_after_if_accepted:.3f}",
-                f"    ощущение жизни по-настоящему: {offer.authenticity_before:.3f}"
-                f"  ->  {offer.authenticity_after_if_accepted:.3f}",
-                f"    погружённость в ленту:     {offer.spectacle_immersion_before:.3f}"
-                f"  ->  {offer.spectacle_immersion_after_if_accepted:.3f}",
-                f"    обязательный просмотр:     {offer.forced_content_count} "
-                f"одобренных материалов.",
+                f"  обязательный просмотр: {offer.forced_content_count} материалов",
                 "",
-                "Если ты откажешься — всё останется как есть, и долг сохранится "
-                "полностью.",
+                "При отказе долг и рейтинг останутся прежними.",
                 "",
                 "Поля JSON:",
                 "  - accept:        bool   (true = принять, false = отказаться)",
